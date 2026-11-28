@@ -1474,7 +1474,7 @@ impl VictoryLauncherApp {
                         ui.add_space(8.0);
 
                         if self.preparation_verified() {
-                            theme::status_pill(ui, "Gráficos listos", theme::STATUS_OK);
+                            theme::status_pill(ui, "Precarga al día", theme::STATUS_OK);
                         } else if !is_running {
                             if let Some(legacy) = self.cache.legacy_importable.clone() {
                                 let imp = Button::new(
@@ -1932,7 +1932,7 @@ impl VictoryLauncherApp {
                             (&mut settings.send_bar, "VICTORY_SEND_BAR (envíos en VRAM)"),
                             (&mut settings.wc_no_back, "VICTORY_WC_NO_BACK"),
                             (&mut settings.wait_textures, "Esperar carga completa de texturas"),
-                            (&mut settings.record_pipelines, "Grabar catálogo de pipelines (VICTORY_PIPELINE_BOOK)"),
+                            (&mut settings.record_pipelines, "Grabar también los pipelines que el juego crea y no usa"),
                             (&mut settings.use_diag_build, "Usar compilación de diagnóstico (diag)"),
                             (&mut settings.gpu_timing, "Medir tiempos GPU por shader (VICTORY_GPU_TIMING)"),
                         ] {

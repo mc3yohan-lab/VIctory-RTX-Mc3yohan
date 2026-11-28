@@ -46,6 +46,9 @@ fn warm_retries_a_refused_pipeline_even_with_a_legacy_completion() {
     let third = warm(&[]);
     assert!(third.contains("1 made before"), "{third}");
     assert!(third.contains("0 to make"), "{third}");
+    fs::write(pipelines.join("early-pipelines.txt"), format!("{}\n{}\n", "ab".repeat(16), "ef".repeat(16))).unwrap();
+    let used = warm(&["--used"]);
+    assert!(used.contains("used pipeline descriptions: 2 requested, 1 recorded, 1 missing"), "{used}");
 
     // The isolated worker must approve a target before the same-process library
     // pass tries it, even when an older run succeeded under this fingerprint.

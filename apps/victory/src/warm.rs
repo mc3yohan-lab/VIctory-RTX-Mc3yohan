@@ -65,6 +65,16 @@ pub fn run(
     }
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    if used {
+        let mut missing = early.clone();
+        for key in &keys {
+            missing.remove(key.as_str());
+        }
+        println!(
+            "used pipeline descriptions: {} requested, {} recorded, {} missing",
+            early.len(), early.len() - missing.len(), missing.len()
+        );
+    }
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {

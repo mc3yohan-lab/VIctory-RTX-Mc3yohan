@@ -63,7 +63,7 @@ Haz doble clic en **`Launch-VIctory-RTX.cmd`** (o directamente en `target\releas
 
 En el primer inicio, el asistente te guiará en **3 pasos simples**:
 1. **Carpeta de tu copia local:** Pulsa **Buscar automáticamente** o **Elegir carpeta** y selecciona la carpeta externa donde guardas tus archivos de consola (nunca dentro de la carpeta del repositorio). El launcher genera `victory.toml` automáticamente.
-2. **Preparar gráficos (1 clic):** Traduce los shaders a DXIL Wave32 **v6** (`~975 MB`) y precalienta la biblioteca de pipelines (`host-pipelines.bin`, `~255 MB`) dejando 2 núcleos libres para tu PC. Solo necesitas hacerlo una vez (o tras actualizar el traductor) para evitar congelamientos y tirones al jugar.
+2. **Preparar gráficos** traduce los shaders a DXIL Wave32 y precalienta los pipelines registrados. Al jugar, el motor local guarda en la caché privada las descripciones de los pipelines que pide cada escena, incluidas las variantes de formato. Si la partida amplía el catálogo, el launcher indica que hay una preparación pendiente. El registro informa cuántos pipelines usados tienen una descripción y cuántos quedan por registrar.
 3. **Elegir perfil y jugar:** Selecciona el perfil acorde a tu tarjeta gráfica y pulsa **JUGAR**.
 
 En **Ajustes → Motor del perfil** puedes guardar el motor junto al nombre del perfil. El perfil local **Nítido 1080p** usa salida 1920×1080. Para repetir su preparación desde PowerShell, ejecuta `Start-Process .\target\release\VIctory-RTX.exe -ArgumentList --prepare-current-profile -Wait -PassThru` y comprueba `ExitCode`.

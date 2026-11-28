@@ -121,7 +121,7 @@ cargo build --locked --profile diag -p victory --features diagnostics
 ### 2. Easiest Way to Run: Native Desktop Launcher (`VIctory-RTX.exe`)
 Double-click **`Launch-VIctory-RTX.cmd`** (or `target\release\VIctory-RTX.exe`) — **no PowerShell flags, no manual `victory.toml` editing**:
 1. Choose your external console dump folder (auto-generates `victory.toml`; cover art is loaded locally from your folder at runtime).
-2. Click **Preparar gráficos / Build Shaders** once to pre-translate Wave32 v6 shaders (`~975 MB`) and pre-warm `host-pipelines.bin` (`~255 MB`).
+2. Click **Preparar gráficos / Build Shaders** to translate Wave32 shaders and warm recorded pipelines. As you play, the local engine records the pipeline descriptions requested by each scene, including render-target format variants, in your private cache. When the catalog grows, the launcher marks preparation as pending. The preparation log reports how many requested pipelines have a recorded description and how many are still missing.
 3. Pick a preset (**Recomendado**, **Fluido 720p** native `1280×720`, **Equilibrado 1080p**, **Nítido 1080p**, **Alta 1440p**, **4K FSR 3.1**, or **Modo Seguro**), optionally toggle keyboard & mouse look, and press **JUGAR / PLAY**.
 4. Press **`F3`** in-game for the live telemetry HUD, and use the **Logs** tab for sanitized diagnostic reports.
 

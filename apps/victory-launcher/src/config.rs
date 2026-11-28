@@ -683,6 +683,8 @@ impl LauncherConfig {
         set("VICTORY_HOLES_ONCE", "30");
         if self.record_pipelines {
             set("VICTORY_PIPELINE_BOOK", "1");
+        } else if std::env::var_os("VICTORY_PIPELINE_BOOK").is_none() {
+            set("VICTORY_PIPELINE_BOOK", "used");
         }
 
         // --- Claves del traductor Wave32 (deben coincidir con shaders/warm) ---

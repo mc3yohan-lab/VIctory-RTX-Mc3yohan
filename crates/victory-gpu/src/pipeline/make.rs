@@ -91,6 +91,10 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input(&shaders);
+        let key = key.finalize().to_hex()[..32].to_owned();
+        if super::known::recording() == super::known::Recording::All {
+            super::known::note(&key, &shaders, graphics.as_deref());
+        }
         Pending {
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
@@ -101,15 +105,11 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             done: (Mutex::new(()), Condvar::new()),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
             first_wait: AtomicU64::new(0),
         }
-    }
-
-    pub(super) fn key(&self) -> &str {
-        &self.key
     }
 
     fn startup_producer_hash(&self) -> Option<&str> {
@@ -256,6 +256,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     let lighting = if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        if super::known::recording() == super::known::Recording::Used {
+            super::known::note(&p.key, &p.shaders, p.graphics.as_deref());
+        }
         scene_lighting(&p.key).map(|(group, pass)| (group, pass, crate::frame::current()))
     } else {
         None
@@ -838,6 +841,50 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_book_includes_requested_format_variants() {
+        use super::super::{known, library, shader};
+        const FIXTURE: &str = "VICTORY_TEST_PIPELINE_RECORDING_DIR";
+        let Ok(dir) = std::env::var(FIXTURE) else {
+            for mode in ["0", "used", "1"] {
+                let dir = tempfile::tempdir().unwrap();
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "pipeline::make::tests::warm_book_includes_requested_format_variants"])
+                    .env(FIXTURE, dir.path())
+                    .env("VICTORY_PIPELINE_BOOK", mode)
+                    .output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+                assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        library::use_pipeline_cache(dir.clone());
+        let vs = shader("vertex", b"synthetic vertex");
+        let mut state = Box::<GraphicsState>::default();
+        state.targets.NumRenderTargets = 1;
+        let base = Arc::new(Pending::new(vec![vs], Some(state)));
+        let mut formats = base.formats;
+        formats[0] = 28; // RGBA8_UNORM
+        let requested = variant(&base, base.graphics.as_deref().unwrap(), &formats);
+        assert_ne!(base.key, requested.key);
+        // Exercise first-use recording even when compilation returned no host PSO.
+        assert!(requested.made.set(None).is_ok());
+        for _ in 0..2 {
+            assert!(ready(requested).is_none());
+        }
+        known::flush();
+        let mut recorded = known::keys(&dir);
+        recorded.sort();
+        let mut expected = match known::recording() {
+            known::Recording::Off => vec![],
+            known::Recording::Used => vec![requested.key.clone()],
+            known::Recording::All => vec![base.key.clone(), requested.key.clone()],
+        };
+        expected.sort();
+        assert_eq!(recorded, expected);
+    }
 
     #[test]
     fn only_the_two_first_frame_compute_producers_are_promoted_at_creation() {

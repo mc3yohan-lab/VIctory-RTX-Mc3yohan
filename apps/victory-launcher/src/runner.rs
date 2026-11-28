@@ -134,6 +134,7 @@ pub struct PrepProgress {
     pub done: u64,
     pub total: u64,
     pub unsupported: u64,
+    pub missing_pipeline_descriptions: u64,
     pub shaders_cached: Option<u64>,
     pub last_summary: String,
 }
@@ -149,6 +150,13 @@ impl PrepProgress {
 
     pub fn observe_line(&mut self, line: &str) {
         let trimmed = line.trim();
+        if let Some(coverage) = trimmed.strip_prefix("used pipeline descriptions: ")
+            && let Some((_, last)) = coverage.rsplit_once(", ")
+            && let Some(missing) = last.strip_suffix(" missing").and_then(|n| n.parse().ok())
+        {
+            self.missing_pipeline_descriptions = missing;
+            return;
+        }
         if let Some(idx) = trimmed.find(" shaders in the cache") {
             let num_str = trimmed[..idx].split_whitespace().last().unwrap_or("");
             if let Ok(n) = num_str.parse::<u64>() {
@@ -1042,7 +1050,7 @@ impl ProcessRunner {
                 _ => result,
             };
             let success = !st.cancel_requested && matches!(&result, Ok(0));
-            let note = match result {
+            let mut note = match result {
                 _ if st.cancel_requested => "Preparación cancelada.".to_owned(),
                 Ok(0) if st.progress.unsupported > 0 => format!(
                     "{} completado con {} shaders sin traducir. Consulta el registro.",
@@ -1053,6 +1061,12 @@ impl ProcessRunner {
                 Ok(c) => format!("{} terminó con código {c}.", kind.label_es()),
                 Err(e) => format!("Error en {}: {e}", kind.label_es()),
             };
+            if success && st.progress.missing_pipeline_descriptions > 0 {
+                note.push_str(&format!(
+                    " Faltan descripciones de {} pipelines usados. Se pueden registrar al repetir esas escenas.",
+                    st.progress.missing_pipeline_descriptions
+                ));
+            }
             st.finish(note.clone());
             if success { Ok(()) } else { Err(note) }
         }))
@@ -1674,7 +1688,17 @@ fn preparation_stamp(
     env: &BTreeMap<String, String>,
 ) -> std::io::Result<PathBuf> {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"victory-launcher-prepared-1");
+    hash.update(b"victory-launcher-prepared-2");
+    // The pipeline book is append-only. A newly recorded recipe or newly
+    // requested key gives the next preparation more work under the same profile.
+    for file in ["known-pipelines.bin", "early-pipelines.txt"] {
+        let bytes = match root.join("pipelines").join(file).metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        hash.update(&bytes.to_le_bytes());
+    }
     for path in [exe, title] {
         let metadata = path.metadata()?;
         hash_prep_part(&mut hash, path.as_os_str().as_encoded_bytes());
@@ -2022,6 +2046,16 @@ mod tests {
         env.insert("VICTORY_SHADER_OPT".to_owned(), "32".to_owned());
         assert!(!preparation_stamp(root, &exe, &title, &cfg, &hw, &env).unwrap().is_file());
         env.insert("VICTORY_SHADER_OPT".to_owned(), "191".to_owned());
+        std::fs::create_dir(root.join("pipelines")).unwrap();
+        let book = root.join("pipelines/known-pipelines.bin");
+        std::fs::write(&book, [1, 2, 3]).unwrap();
+        let with_recipe = preparation_stamp(root, &exe, &title, &cfg, &hw, &env).unwrap();
+        assert_ne!(stamp, with_recipe);
+        record_preparation(&with_recipe).unwrap();
+        std::fs::write(root.join("pipelines/early-pipelines.txt"), "used\n").unwrap();
+        let with_use = preparation_stamp(root, &exe, &title, &cfg, &hw, &env).unwrap();
+        assert_ne!(with_recipe, with_use);
+        record_preparation(&with_use).unwrap();
         std::fs::write(&exe, "updated engine").unwrap();
         assert!(!preparation_stamp(root, &exe, &title, &cfg, &hw, &env).unwrap().is_file());
     }
@@ -2139,5 +2173,7 @@ mod tests {
         p.observe_line("350 of 1686, 48 s");
         assert_eq!(p.done, 350);
         assert_eq!(p.total, 1686);
+        p.observe_line("used pipeline descriptions: 4098 requested, 3335 recorded, 763 missing");
+        assert_eq!(p.missing_pipeline_descriptions, 763);
     }
 }

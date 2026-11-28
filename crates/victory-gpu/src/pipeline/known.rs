@@ -1,5 +1,5 @@
-//! Every pipeline the title has ever created, kept on disk
-//! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
+//! The pipelines the title requested (`VICTORY_PIPELINE_BOOK=used`) or every
+//! pipeline it created (`1`), kept on disk, and their host pipelines made ahead of a run
 //! (`victory warm`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -39,10 +40,20 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Recording {
+    Off,
+    Used,
+    All,
+}
+
+pub(super) fn recording() -> Recording {
+    static MODE: OnceLock<Recording> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PIPELINE_BOOK").as_deref() {
+        Ok("1") => Recording::All,
+        Ok("used") => Recording::Used,
+        _ => Recording::Off,
+    })
 }
 
 struct Book {
@@ -57,32 +68,44 @@ struct Book {
 struct Recorder {
     book: Mutex<Book>,
     writer: writer::Writer,
+    // The two append-only files and their tail repair have a single writer.
+    _lease: std::fs::File,
 }
 
 static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
 
+/// Index the catalog before the title starts, outside its first draw.
+pub fn start_recording() {
+    if recording() != Recording::Off {
+        let _ = book();
+    }
+}
+
 fn book() -> Option<&'static Recorder> {
     BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
+        let dir = super::library::folder()?;
         std::fs::create_dir_all(&dir).ok()?;
+        let lease = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .share_mode(0).open(dir.join("known-writer.lock")).map_err(|e| {
+                tracing::warn!(error = %e, "pipeline descriptions unavailable for recording");
+            }).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
+            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); })?,
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
-            }),
+            })?,
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end) {
+                std::fs::OpenOptions::new().write(true).open(&path).ok()?.set_len(end).ok()?;
             }
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         Some(Recorder {
+            _lease: lease,
             writer: writer::Writer::start(flush).ok()?,
             book: Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }),
         })
@@ -90,7 +113,7 @@ fn book() -> Option<&'static Recorder> {
     .as_ref()
 }
 
-/// The title created a pipeline.
+/// Keep the description and shaders for a pipeline selected by the recording mode.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
@@ -197,29 +220,39 @@ fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()>
 
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
-    let len = file.metadata().map_or(0, |m| m.len());
+fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> Option<u64> {
+    let file = match std::fs::File::open(dir.join(SHADERS)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let len = file.metadata().ok()?.len();
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
     let mut head = [0u8; 37];
-    while file.read_exact(&mut head).is_ok() {
+    while at + 37 <= len {
+        file.read_exact(&mut head).ok()?;
         let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+        if at + 37 + u64::from(size) > len {
             break;
         }
+        file.seek_relative(i64::from(size)).ok()?;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..33]);
         f(head[0], hash, at + 37, size);
         at += 37 + u64::from(size);
     }
-    at
+    Some(at)
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u64> {
+    let bytes = match std::fs::read(dir.join(PIPELINES)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -227,20 +260,20 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         f(n, entry);
         (at, n) = (at + 4 + size, n + 1);
     }
-    at as u64
+    Some(at as u64)
 }
 
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
+    let _ = walk_pipelines(dir, |_, _| n += 1);
     n
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
+    let _ = walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
@@ -293,12 +326,12 @@ pub fn use_translations(dir: PathBuf) {
 pub fn populate_library(dir: &Path, which: &[usize], jobs: usize) -> (usize, usize) {
     super::library::use_pipeline_cache(dir.to_path_buf());
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| {
+    let _ = walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
     });
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    let _ = walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
@@ -352,11 +385,11 @@ pub fn populate_library(dir: &Path, which: &[usize], jobs: usize) -> (usize, usi
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
+    let _ = walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    let _ = walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
@@ -552,6 +585,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inaccessible_catalog_is_not_a_torn_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(PIPELINES), [4, 0, 0, 0, 1, 2, 3, 4]).unwrap();
+        let _reader = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(dir.join(PIPELINES)).unwrap();
+        assert_eq!(walk_pipelines(dir, |_, _| ()), None);
+        assert_eq!(walk_shaders(dir, |_, _, _, _| ()), Some(0));
+        std::fs::create_dir(dir.join(SHADERS)).unwrap();
+        assert_eq!(walk_shaders(dir, |_, _, _, _| ()), None);
+    }
+
+    #[test]
     fn failed_open_retries_before_later_records() {
         for blocked in [SHADERS, PIPELINES] {
             let tmp = tempfile::tempdir().unwrap();
@@ -641,7 +687,7 @@ mod tests {
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _| ()), Some(48));
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -650,7 +696,7 @@ mod tests {
         shader.extend_from_slice(&shader.clone()[..20]);
         std::fs::write(dir.join(SHADERS), &shader).unwrap();
         let mut seen = Vec::new();
-        assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
+        assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), Some(one));
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
