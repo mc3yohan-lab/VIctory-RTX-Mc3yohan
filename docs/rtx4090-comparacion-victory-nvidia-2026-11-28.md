@@ -1,6 +1,6 @@
 # VIctory-NVIDIA y nuestra RTX 4090 · 28 de noviembre de 2026
 
-La referencia de esta comparación es la versión publicada `v2026.11.28.01` (`63b902f`). La base local es `nvidia-rtx4090` en `e322d0a`. El criterio para elegir motor sigue siendo calidad gráfica en la oficina, la piscina y la lancha, seguida de 30 FPS renderizados durante 15 minutos de control con un mínimo de 20 FPS por ventana. [Prueba local anterior](rtx4090-informe-2026-11-27.md)
+La primera comparación usó VIctory-NVIDIA `v2026.11.28.01` (`63b902f`) y la rama local `nvidia-rtx4090` en `e322d0a`. Más abajo se documentan las pruebas posteriores del launcher local y la revisión de `.03`. El criterio para elegir motor sigue siendo calidad gráfica en la oficina, la piscina y la lancha, seguida de 30 FPS renderizados durante 15 minutos de control con un mínimo de 20 FPS por ventana. [Prueba local anterior](rtx4090-informe-2026-11-27.md)
 
 ## Qué cambió en el fork
 
@@ -200,3 +200,49 @@ Se descomprimieron en memoria los 26.503 registros reconocidos del archivo de sh
 ## Repetición de la partida desde el launcher
 
 El launcher admite `--play-current-profile` para ejecutar el mismo perfil guardado, entorno y motor que usa el botón **Jugar**. El proceso espera al cierre del juego y devuelve un error si el motor falla. El registro identifica el perfil por nombre cuando coincide con los ajustes en vigor. En la prueba con un motor sintético se verificaron Series X, salida 1920×1080, escala 1, espera de texturas y mallas indirectas de una dimensión. Un hijo que terminó correctamente produjo salida 0 del launcher y uno que devolvió 19 produjo salida 1 y dejó el 19 en el registro.
+
+### Piscina en el motor normal a 1080p
+
+Se reprodujeron la piel, el cabello, la tela y la iluminación de la terraza con el motor local en dos ejecuciones independientes. Una usó la compilación optimizada de diagnóstico. La otra arrancó mediante el launcher de escritorio con el perfil **RTX 4090 · 1080p terreno**, generación de cuadros apagada y el cambio de Neptune desactivado. En dos parejas de imágenes alineadas, la correlación dentro del recorte de los personajes fue 0,969 en ambos casos. A una escala común de 480×244, el borde superior del sombrero difería en un píxel de mediana en ambas parejas. Una muestra del suelo iluminado dio RGB (239, 223, 196) en el launcher y (238, 220, 193) en el diagnóstico.
+
+La captura de la ventana ya mostraba detalle antes del disparo de diagnóstico. La sonda comparó dos destinos de color en ocho coordenadas durante cuatro cuadros. Se ejecutaron 180 dibujos de seis variantes de shader seleccionadas. Las dos escrituras que cambiaron el color correspondían al fondo y al borde de un brazo. El interior de los torsos quedó sin un dibujo atribuible con ese filtro. En un arranque previo se había cargado la misma biblioteca de 278.831.000 bytes y se veía suelo iluminado con personajes más lisos. Cambiaron el número de traducciones disponibles y la compilación del motor. No se ha aislado la causa de todos los defectos de piel.
+
+En el registro del cuadro defectuoso había 12 operaciones de deformación de personajes de bajo detalle. En los dos cuadros detallados analizados había 12 de deformación completa y dos de bajo detalle por cuadro. En uno se registraron 205 dibujos de personajes texturizados y 216 de pelo. Esas dos familias no aparecían en el registro del cuadro defectuoso. Los registros tienen distinta cobertura y el historial de píxel sólo incluyó seis variantes. En los cuatro arranques, el título ya había enlazado un shader de personajes texturizados entre 123 y 127 s antes de la toma. Importa identificar qué geometría pidió para los bañistas en ese instante y qué recibió la GPU.
+
+El registro de la partida con personajes angulosos confirma que el controlador ya había creado pipelines con 13 de las 14 parejas de shaders de malla y píxel de los dos cuadros detallados. La creación ocurrió entre 86 y 126 segundos antes de la toma defectuosa. Esas 13 parejas cubren 368 de 369 envíos identificados en los dos cuadros buenos. El estado completo del pipeline puede variar aunque coincida la pareja, y aún falta atribuir el torso a un envío concreto. Estos resultados dan prioridad a comprobar la selección de malla, nivel de detalle y datos de entrada en el momento del dibujo.
+
+Se tradujeron por separado los 24 shaders de cómputo con accesos de 16 bits de los cuadros detallados. Los 425 accesos tienen información de tipo en las tablas del motor local. La ruta estática que modifica VIctory-NVIDIA `.03` para tablas sin esa información no interviene en esos accesos. [Versión comparada de VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.28.03)
+
+En el fotograma degradado, 14.072 descriptores de texturas estaban pendientes de revisión. El más antiguo se había escrito 1.122 presentaciones antes. En la partida detallada del launcher había 1.645 pendientes y el más antiguo tenía 164 presentaciones. El tiempo desde el primer enlace del shader de personaje hasta el plano fue parecido, pero durante ese tiempo el motor sólo presentó 342 cuadros en la captura degradada y 1.254 en la detallada de diagnóstico. Queda por identificar qué recursos de esos descriptores intervienen en el dibujo de los dos personajes. La prueba sintética D3D12 WARP conservó los 128 patrones de 16 bits enviados, incluidos índices 0xFFFF, NaN y subnormales. [Prueba local de vistas de 16 bits](../crates/victory-shader/src/emit/valu_tests.rs)
+
+### Qué preparó el launcher
+
+La repetición real con **Preparar gráficos** tardó 6 min 35 s. Se registraron 25.784 shaders en caché y 201 entradas sin traducir. De las 85 descripciones nuevas que se intentaron, 83 produjeron un pipeline y dos de cómputo siguieron pendientes. La última fase reconstruyó 3.333 pipelines ya verificados en 283,7 s. La biblioteca resultante ocupó 279.813.990 bytes y la partida posterior la cargó correctamente. La configuración del perfil conservó su huella.
+
+El catálogo local contenía 83.559 descripciones. De las 4.098 claves del historial de uso, 3.335 tenían una descripción y 763 carecían de ella. De estas últimas, 490 también aparecían en un catálogo privado anterior de VIctory-NVIDIA. Una clave puede proceder de otra versión del motor. El juego local permite registrar su propia descripción cuando vuelve a solicitarla. El modo `VICTORY_PIPELINE_BOOK=used` guarda las que pide cada dibujo o despacho, incluidas las variantes creadas para un formato de destino distinto. El modo `1` conserva el catálogo completo. La precarga informa de su cobertura y el launcher vuelve a indicar preparación pendiente cuando crece el catálogo.
+
+### Prueba del cambio de dibujos indirectos de Neptune
+
+Se compararon dos arranques del mismo ejecutable desde el launcher, con el perfil de Series X a 1080p nativos, FG apagado y copias iniciales idénticas de la partida y 25.892 archivos de caché. La única opción experimental que se varió fue la agrupación de un único `Draw` o `DrawIndexed` indirecto. Se mantuvo el tratamiento local de las mallas que usan una dimensión. [Implementación de referencia de Neptune](https://github.com/zm0kiemedia/Neptune_VI/blob/b900c6467c17b488dc448cf7f81ecb248f6b0573/crates/victory-gpu/src/draw.rs#L3640-L3670)
+
+Con la opción apagada, la piedra de la terraza, el pelo y el relieve de la piel eran visibles. Con la opción encendida, reaparecieron los personajes angulosos y una franja de terraza muy oscura. En los recortes de la ventana, a 240×135, el color mediano de esa franja fue RGB (239, 224, 199) y (8, 7, 9), respectivamente. Las cámaras tienen posiciones algo diferentes. El segundo arranque sólo conservó el plano de la piscina a resolución reducida. Los dos ya habían creado pipelines D3D12 para las 14 parejas de shaders de los personajes detallados. Cerca de la toma, el segundo tenía 286 descriptores pendientes de revisión frente a 1.645 en el primero. El defecto se reprodujo también con una cola corta. En una pasada por variante quedan sin separar el efecto del cambio y las variaciones de streaming entre arranques. El cambio experimental quedó fuera del motor distribuido.
+
+Durante el tramo común de **40,368 segundos de control de la lancha**, las dos pasadas registraron todas las ventanas de FPS por debajo de 20. La generación de cuadros estaba apagada.
+
+| Métrica del tramo común | Opción apagada | Opción encendida |
+|---|---:|---:|
+| FPS nativos mínimos por ventana | 6,9 | 5,0 |
+| FPS nativos de mediana | 10,65 | 11,7 |
+| Intervalo entre presentaciones, p95 | 203,5 ms | 264,9 ms |
+| Intervalo entre presentaciones, p99 | 315,5 ms | 578,8 ms |
+| Intervalos de más de 50 ms | 74,0 % | 94,0 % |
+
+El control sin el cambio acumuló 117,894 segundos de juego verificable, con una mediana de 11,0 FPS en todo ese tramo. En la variante experimental desapareció el HUD y el piloto dejó de enviar entradas al segundo 43,73. La evidencia guardada no permite atribuir la desaparición a un fallo de misión. Ambos procesos terminaron con código 0 y las huellas de los archivos personales coincidieron antes y después.
+
+### VIctory-NVIDIA .03 y VIctory-NVIDIA-Lite
+
+En esta RTX 4090, la versión `v2026.11.28.03` arrancó mediante el launcher y pasó por la piscina con Series X, escena a 1920×1080, salida a 2560×1440 y FG y DLSS apagados. Se veían las losas, el pelo y el relieve de la piel. El contador marcaba **9,5 FPS** en un cuadro de ese plano. La pasada duró 390 s. La ventana se cerró y el informe todavía enumeraba el PID del juego. Se verificó más tarde que el PID ya no existía. Esta pasada prueba el arranque y la imagen en esa escena. La estabilidad a 30 FPS durante 15 minutos sigue pendiente. [Versión probada](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.28.03)
+
+Antes de jugar, el trabajo de shaders de la versión .03 terminó con 25.760 entradas en caché y 225 sin traducir. De los 83.569 pipelines enumerados, 2.842 habían quedado registrados como completados cuando se pausó la precarga. El ritmo de los primeros 2.000 fue de 99 s y la proyección superaba una hora para un catálogo completo. Se reanudó el juego con esa preparación parcial. El siguiente arranque de precarga puede continuar desde los registros del mismo ejecutable y controlador.
+
+VIctory-NVIDIA-Lite, de Dipuuu111, apunta a equipos con **8 GB de VRAM y 16 GB de RAM**. Reduce reservas y revisiones de texturas, con cambios que pueden influir en la llegada tardía de materiales. Su README parte de aproximadamente 10–12 FPS nativos en portátiles RTX de 8 GB y presenta 20–30 FPS como objetivo. El ejemplo del fork usa Series S. Su comando `play --res 1080to1440` permite igualar la escena y salida de la prueba .03. La revisión fijó el código en `7921fa7`. La página de releases del proyecto estaba vacía. [Código revisado](https://github.com/Dipuuu111/VIctory-NVIDIA-Lite/commit/7921fa75509ed421b810985ac310306f81067d88) · [Objetivo de Lite](https://github.com/Dipuuu111/VIctory-NVIDIA-Lite#roadmap-in-progress)
