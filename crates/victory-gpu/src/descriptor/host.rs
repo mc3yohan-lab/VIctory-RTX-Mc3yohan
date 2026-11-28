@@ -6412,6 +6412,17 @@ mod tests {
         };
         let memory = vec![0u64; 1 << 13];
         let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // The offset is relative to the backing copy. Heap placement could make
+        // a view 8 bytes past `start` land on a 456-byte element in a loose window.
+        struct RegisteredBuffer(u64);
+        impl Drop for RegisteredBuffer {
+            fn drop(&mut self) {
+                crate::shadow::unregister(self.0 as usize, self.0);
+            }
+        }
+        let backing_bytes = 4 * 456 + 32;
+        crate::shadow::register(start as usize, start, backing_bytes);
+        let _backing = RegisteredBuffer(start);
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -6448,26 +6459,19 @@ mod tests {
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
         }
-        // Register the backing range so the host copy starts at `start`,
-        // independent of the loose memory window that contains the allocation.
         let mut v = view(start, false);
         let View::Placed(_, _, desc) = &mut v else { unreachable!() };
         desc[4] = 1; // FirstElement, at byte offset 456 in the copy
         desc[6] = 3; // NumElements
-        let key = start as usize;
-        crate::shadow::register(key, start, 4 * 456);
-        let made = make(&v, at);
-        let refreshed = buffer_copy(&v);
-        crate::shadow::unregister(key, start);
-        let made = made.expect("a view").expect("a buffer");
-        let (copy, address, bytes) = refreshed.unwrap();
+        let made = make(&v, at).expect("a view").expect("a buffer");
+        let (copy, address, bytes) = buffer_copy(&v).unwrap();
         assert_eq!((address, bytes), (start + 456, 3 * 456));
         assert_eq!(made, copy.buffer, "the descriptor and refresh share a copy");
         if victory_shader::emit::raw_views() == 0 && raw_structured_exact() {
             assert_eq!(copy.span(), (address, bytes));
             eprintln!("the structured slot without a raw twin uses a view-relative copy");
         } else {
-            assert_eq!(copy.span(), (start, 4 * 456));
+            assert_eq!(copy.span(), (start, backing_bytes));
         }
         for (off, raw) in [(16, true), (32, false)] {
             let v = view(start + off, raw);
