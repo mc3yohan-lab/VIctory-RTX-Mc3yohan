@@ -1191,16 +1191,39 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.due_and_census(frame, max != 0).0, max)
     }
 
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
+    /// Count the queue and optionally gather due slots for [`Self::in_order`] in one
+    /// walk under the heap lock. The first five counters are slots, due, waiting for
+    /// memory, partly uploaded, and the age of the oldest due write. The last two
+    /// are due rechecks of a completed upload and the oldest due unfinished upload.
+    /// Adapted from trustno1-coder/VIctory-NVIDIA f4608f0c (GPL-3.0-or-later).
+    fn due_and_census(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+        let mut counts = [self.slots.len() as u64, 0, 0, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            let recheck = w.mapped == 0 && w.checked.2 != 0;
+            if w.mapped > 0 {
+                counts[3] += 1;
+            } else if w.looks > 0 && !recheck {
+                counts[2] += 1;
+            }
+            if w.due <= frame {
+                let age = frame.saturating_sub(w.written);
+                counts[1] += 1;
+                counts[4] = counts[4].max(age);
+                if recheck {
+                    counts[5] += 1;
+                } else {
+                    counts[6] = counts[6].max(age);
+                }
+                if collect {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
+            }
         }
-        due
+        (due, counts)
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
@@ -1393,25 +1416,6 @@ impl TextureQueue {
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
-    }
-
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
-    fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
     }
 }
 
@@ -2322,12 +2326,9 @@ impl HostHeap {
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
-    /// ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
-        };
+    /// ([`TextureQueue::due_and_census`]).
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 7]) {
+        let (due, census) = self.textures.lock().unwrap_or_else(|e| e.into_inner()).due_and_census(frame, max != 0);
         (TextureQueue::in_order(due, max), census)
     }
 
@@ -6494,7 +6495,7 @@ mod tests {
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
         assert_eq!(q.due(9, 2).len(), 2);
-        assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
+        assert_eq!(q.due_and_census(9, false).1, [9, 9, 0, 0, 8, 0, 8]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w17 = write(&q, 17);
@@ -6506,7 +6507,7 @@ mod tests {
             // Due again, and ahead of every slot never looked at.
             assert_eq!(q.due(frame, 100)[0].0, 17);
         }
-        assert_eq!(q.census(9)[2], 1);
+        assert_eq!(q.due_and_census(9, false).1[2], 1);
         q.done(17, w17);
         assert!(!q.due(u64::MAX, 100).iter().any(|d| d.0 == 17));
         // Uploaded with part of its memory there: kept, with what was there.
@@ -6535,6 +6536,31 @@ mod tests {
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
     }
 
+    #[test]
+    fn texture_queue_census_distinguishes_due_rechecks_and_unfinished_uploads() {
+        let mut q = TextureQueue::default();
+        for (slot, written, due) in [(10, 1, 1), (11, 10, 10), (12, 40, 40), (13, 198, 201)] {
+            q.written(slot, written, due, false);
+        }
+        let [uploaded, missing, partial] = [10, 11, 12].map(|slot| q.slots[&slot].write);
+        q.recheck(10, uploaded, 200, (0x1000, 4096), 123, 0, 1, false);
+        q.later(11, missing, 198, 1);
+        q.partly(12, partial, 200, 512);
+
+        let (due, census) = q.due_and_census(200, true);
+        assert_eq!(census, [4, 3, 1, 1, 199, 1, 190]);
+        let mut slots: Vec<_> = TextureQueue::in_order(due, 10).into_iter().map(|(slot, _)| slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [10, 11, 12]);
+        assert_eq!(q.due_and_census(200, false), (Due::default(), census));
+        assert_eq!(q.due_and_census(198, false).1, [4, 0, 1, 1, 0, 0, 0]);
+
+        // Its previous fingerprint survives a partial refresh. The current
+        // upload still has missing levels and belongs with unfinished work.
+        q.partly(10, uploaded, 200, 1024);
+        assert_eq!(q.due_and_census(200, false).1, [4, 3, 1, 2, 199, 0, 199]);
+    }
+
     /// Slots held back for lack of room on the card are not handed out
     /// until their frame, keep their place, are not counted as waiting
     /// for their memory, and all come back at once when the card has room;
@@ -6554,7 +6580,7 @@ mod tests {
         let now: Vec<u32> = q.due(2, 100).into_iter().map(|d| d.0).collect();
         assert!(!now.contains(&20) && !now.contains(&21));
         assert!(now.contains(&22) && now.contains(&23));
-        assert_eq!(q.census(2)[2], 0, "held slots do not wait for their memory");
+        assert_eq!(q.due_and_census(2, false).1[2], 0, "held slots do not wait for their memory");
         // Due again at their frame, in the order they had.
         assert_eq!(q.due(101, 100), due);
         // Slot 21 is written again while held: due as written.
